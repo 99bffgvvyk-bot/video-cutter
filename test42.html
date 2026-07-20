@@ -1,0 +1,209 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+    <title>Видео-обрезка (без потери качества)</title>
+    <script src="https://cdn.jsdelivr.net/npm/mp4box@0.5.2/dist/mp4box.all.min.js"></script>
+    <style>
+        body {
+            font-family: -apple-system, system-ui, sans-serif;
+            max-width: 500px;
+            margin: auto;
+            padding: 1rem;
+            background: #f5f5f5;
+        }
+        .container {
+            background: white;
+            border-radius: 1rem;
+            padding: 1.2rem;
+            box-shadow: 0 2px 8px rgba(0,0,0,0.1);
+        }
+        input, button {
+            font-size: 1rem;
+            padding: 0.7rem;
+            margin: 0.3rem 0;
+            width: 100%;
+            box-sizing: border-box;
+        }
+        button {
+            background: #007aff;
+            color: white;
+            border: none;
+            border-radius: 0.7rem;
+            font-weight: bold;
+        }
+        button:active { opacity: 0.7; }
+        video {
+            width: 100%;
+            margin: 0.5rem 0;
+            border-radius: 0.7rem;
+            background: black;
+        }
+        #status { color: #555; font-size: 0.9rem; margin: 0.5rem 0; }
+        .note { font-size: 0.8rem; color: #888; }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <h2>✂️ Обрезка видео</h2>
+        <p class="note">Без перекодирования, только MP4 (H.264)</p>
+
+        <input type="file" id="fileInput" accept="video/*">
+        <video id="preview" controls muted></video>
+
+        <label>Начало (сек или мм:сс)</label>
+        <input type="text" id="startTime" value="0">
+        <label>Конец (сек или мм:сс)</label>
+        <input type="text" id="endTime" value="5">
+
+        <button id="cutBtn">Вырезать и сохранить</button>
+        <div id="status"></div>
+    </div>
+
+    <script>
+        const fileInput = document.getElementById('fileInput');
+        const video = document.getElementById('preview');
+        const startInput = document.getElementById('startTime');
+        const endInput = document.getElementById('endTime');
+        const cutBtn = document.getElementById('cutBtn');
+        const statusDiv = document.getElementById('status');
+        let videoFile = null;
+
+        // Функция для парсинга времени (секунды или мм:сс)
+        function parseTime(str) {
+            str = str.trim();
+            if (str.includes(':')) {
+                const parts = str.split(':');
+                if (parts.length === 2) {
+                    const min = parseFloat(parts[0]);
+                    const sec = parseFloat(parts[1]);
+                    if (isNaN(min) || isNaN(sec)) return NaN;
+                    return min * 60 + sec;
+                }
+                return NaN;
+            }
+            return parseFloat(str);
+        }
+
+        fileInput.addEventListener('change', (e) => {
+            const file = e.target.files[0];
+            if (!file) return;
+            videoFile = file;
+            const url = URL.createObjectURL(file);
+            video.src = url;
+            video.onloadedmetadata = () => {
+                endInput.value = Math.min(video.duration, 10).toFixed(1);
+                startInput.value = "0";
+            };
+        });
+
+        function log(msg) {
+            statusDiv.textContent = msg;
+        }
+
+        cutBtn.addEventListener('click', async () => {
+            if (!videoFile) {
+                log('❌ Сначала выберите видео');
+                return;
+            }
+            const start = parseTime(startInput.value);
+            const end = parseTime(endInput.value);
+            if (isNaN(start) || isNaN(end) || start < 0 || end <= start) {
+                log('❌ Неверные тайм-коды. Используйте секунды или мм:сс');
+                return;
+            }
+            if (end > video.duration) {
+                log(`⚠️ Конец больше длительности (${video.duration.toFixed(1)} с). Обрежу по конец.`);
+                endInput.value = video.duration.toFixed(1);
+            }
+
+            log('⏳ Чтение видео...');
+            const arrayBuffer = await videoFile.arrayBuffer();
+            log('🔍 Анализ MP4...');
+
+            const mp4boxfile = MP4Box.createFile();
+            mp4boxfile.onError = (e) => log('Ошибка: ' + e);
+            mp4boxfile.onReady = (info) => {
+                log('📦 Нарезка...');
+                const videoTrack = info.tracks.find(t => t.type === 'video');
+                const audioTrack = info.tracks.find(t => t.type === 'audio');
+
+                const outMp4box = MP4Box.createFile();
+                const videoHandler = outMp4box.addTrack({
+                    width: videoTrack.track_width,
+                    height: videoTrack.track_height,
+                    nb_samples: 0,
+                    timescale: videoTrack.timescale,
+                    avcDecoderConfigRecord: videoTrack.avcDecoderConfigRecord,
+                });
+                const audioHandler = audioTrack ? outMp4box.addTrack({
+                    timescale: audioTrack.timescale,
+                    samplerate: audioTrack.audio.sample_rate,
+                    channel_count: audioTrack.audio.channel_count,
+                    samplesize: audioTrack.audio.sample_size,
+                    hdlr: 'soun',
+                    type: audioTrack.type,
+                    description: audioTrack.description,
+                }) : null;
+
+                const processTrack = (track, handler, onDone) => {
+                    const timescale = track.timescale;
+                    const startTime = start * timescale;
+                    const endTime = end * timescale;
+                    let samplesDone = 0;
+                    mp4boxfile.setExtractionOptions(track.id, null, { nbSamples: 1000 });
+                    let first = true;
+                    mp4boxfile.onSamples = (trackId, user, samples) => {
+                        if (trackId !== track.id) return;
+                        for (const sample of samples) {
+                            const dts = sample.dts;
+                            const duration = sample.duration;
+                            if (dts + duration > startTime && dts < endTime) {
+                                handler.addSample(sample.data, {
+                                    duration: sample.duration,
+                                    dts: first ? startTime : dts,
+                                    cts: first ? startTime : sample.cts,
+                                    is_sync: sample.is_sync,
+                                });
+                                first = false;
+                            }
+                        }
+                        samplesDone += samples.length;
+                        if (samplesDone < track.nb_samples) {
+                            mp4boxfile.getSamples(track.id, samplesDone, 1000);
+                        } else {
+                            onDone();
+                        }
+                    };
+                    mp4boxfile.getSamples(track.id, 0, 1000);
+                };
+
+                const finish = () => {
+                    log('💾 Сохранение...');
+                    outMp4box.save('video_cut.mp4', { forceMoov: true }).then(buf => {
+                        const blob = new Blob([buf], {type: 'video/mp4'});
+                        const url = URL.createObjectURL(blob);
+                        const a = document.createElement('a');
+                        a.href = url;
+                        a.download = 'video_cut.mp4';
+                        document.body.appendChild(a);
+                        a.click();
+                        document.body.removeChild(a);
+                        log('✅ Готово! Видео сохранено.');
+                    }).catch(err => log('Ошибка: '+err));
+                };
+
+                processTrack(videoTrack, videoHandler, () => {
+                    if (audioHandler) processTrack(audioTrack, audioHandler, finish);
+                    else finish();
+                });
+            };
+
+            arrayBuffer.fileStart = 0;
+            mp4boxfile.appendBuffer(arrayBuffer);
+            mp4boxfile.flush();
+        });
+    </script>
+</body>
+</html>
